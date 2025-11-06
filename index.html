@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Spirales infinies — Effet d'optique</title>
+<style>
+  /* Reset minimal */
+  html,body{height:100%;margin:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100%;height:100%}
+  /* UI discrète (si vous voulez modifier en live) */
+  .ui {
+    position:fixed; right:12px; top:12px; z-index:10;
+    color:#ddd; font-family:system-ui,Segoe UI,Roboto,Arial;
+    background:rgba(0,0,0,0.35); padding:8px; border-radius:8px;
+    font-size:13px; backdrop-filter:blur(4px);
+  }
+  .ui input[type=range]{ width:120px }
+  .hint{opacity:.6;font-size:12px;margin-top:6px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="ui" id="ui">
+  <div>Spirales: <span id="count">6</span></div>
+  <input id="countRange" type="range" min="1" max="30" value="6">
+  <div class="hint">Espace: pause / R: reset</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: true });
+  let DPR = Math.max(1, window.devicePixelRatio || 1);
+
+  function resize() {
+    DPR = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(innerWidth * DPR);
+    canvas.height = Math.floor(innerHeight * DPR);
+    canvas.style.width = innerWidth + 'px';
+    canvas.style.height = innerHeight + 'px';
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // Paramètres
+  let params = {
+    arms: 6,              // nombre de spirales (bras)
+    turns: 6,             // combien de tours visibles
+    points: 1400,         // nombre de points par bras (qualité)
+    speed: 0.24,          // vitesse rotation globale
+    twist: 0.95,          // intensité de spirale (logarithmic factor)
+    glowAlpha: 0.06,      // intensité du "ghost"/glow
+    baseHue: 235,         // teinte de départ
+    hueSpread: 80,        // dispersion des couleurs
+    radialNoise: 0.7,     // irrégularité (légère)
+    flashChance: 0.007,   // petites impulsions lumineuses
+  };
+
+  // UI bindings
+  const countRange = document.getElementById('countRange');
+  const countLabel = document.getElementById('count');
+  countRange.value = params.arms;
+  countLabel.textContent = params.arms;
+  countRange.addEventListener('input', (e) => {
+    params.arms = +e.target.value;
+    countLabel.textContent = params.arms;
+    regenPalette();
+  });
+
+  // Génération palette pour chaque bras
+  let palette = [];
+  function regenPalette(){
+    palette = [];
+    for(let i=0;i<params.arms;i++){
+      const ratio = i / params.arms;
+      const hue = (params.baseHue + Math.sin(ratio*Math.PI*2)*params.hueSpread) | 0;
+      const sat = 80 + Math.round(10*Math.sin(i));
+      palette.push({ hue, sat });
+    }
+  }
+  regenPalette();
+
+  // Pré-calcul des points pour une spirale de base (unit)
+  function buildSpiralPoints(points, turns, twist){
+    const arr = new Float32Array(points * 2);
+    // Archimedean/logarithmic mix
+    for(let i=0;i<points;i++){
+      const t = i / (points-1);
+      const angle = t * turns * Math.PI * 2;
+      // rayon croît non-linéairement pour donner l'illusion d'infini
+      const r = Math.pow(t, 0.5) * (0.5 + 0.5*Math.pow(t, twist));
+      arr[i*2] = angle;
+      arr[i*2+1] = r;
+    }
+    return arr;
+  }
+
+  let basePoints = buildSpiralPoints(params.points, params.turns, params.twist);
+
+  // Animation state
+  let started = performance.now();
+  let paused = false;
+  let offset = 0;
+
+  // Petit générateur de bruit (pseudo)
+  function noise(x){
+    return (Math.sin(x*12.9898) * 43758.5453) % 1;
+  }
+
+  function draw(now){
+    if(paused){ requestAnimationFrame(draw); return; }
+    const t = (now - started) / 1000;
+    const w = innerWidth, h = innerHeight;
+    ctx.clearRect(0,0,w,h);
+
+    // légère traînée: on dessine un rectangle semi-transparent pour conserver "ghosts"
+    ctx.fillStyle = `rgba(0,0,0,${params.glowAlpha})`;
+    ctx.fillRect(0,0,w,h);
+
+    // center
+    const cx = w/2, cy = h/2;
+    // scale factor to fit spiral to viewport
+    const scale = Math.min(w,h) * 0.9;
+
+    // rotation oscillante pour l'effet optique
+    const globalRot = t * params.speed + Math.sin(t*0.7)*0.05;
+
+    // Dessin des bras
+    for(let a=0;a<params.arms;a++){
+      const armPhase = a / params.arms;
+      const color = palette[a % palette.length];
+      const hue = color.hue;
+      const sat = color.sat;
+
+      ctx.lineWidth = Math.max(0.6, (2.6 - Math.abs(Math.sin(t*0.7 + armPhase*6))*2));
+      ctx.beginPath();
+
+      // on dessine par petits segments pour moduler opacité et width
+      for(let i=0;i<params.points-1;i++){
+        const ang = basePoints[i*2];
+        const r  = basePoints[i*2+1];
+
+        // petit shift selon le temps pour donner l'impression de mouvement infini
+        const shift = (t * 0.25 + armPhase * 0.5) % 1;
+        // avance le point le long de la spirale (bouclage)
+        const idx = (i + Math.floor(shift * params.points)) % params.points;
+        const ang2 = basePoints[idx*2];
+        const r2   = basePoints[idx*2+1];
+
+        // appliquer twist + rotation + bruit radial pour éviter la répétition
+        const rot = globalRot + ang2 * 0.05 + armPhase * Math.PI*2;
+        const radialJitter = (Math.sin((i*0.75 + t*1.1 + a)*0.9) * params.radialNoise) * (0.004 + 0.004*i/params.points);
+
+        const rr = (r2 + radialJitter) * scale;
+        const x = cx + Math.cos(rot) * rr;
+        const y = cy + Math.sin(rot) * rr;
+
+        // couleur progressive (du centre vers l'extérieur)
+        const alphaBase = 0.18 + 0.62 * Math.pow(i/params.points, 1.6);
+        const alphaPulse = 0.08 * Math.sin(t*3 + i*0.02 + a) ;
+        const alpha = Math.max(0, Math.min(1, alphaBase + alphaPulse));
+
+        // stroke style via HSLA pour garder netteté
+        ctx.strokeStyle = `hsla(${hue}, ${sat}%, 55%, ${alpha})`;
+
+        // Draw segment as tiny stroke from current to next
+        if(i === 0){
+          ctx.moveTo(x,y);
+        } else {
+          ctx.lineTo(x,y);
+        }
+      }
+      ctx.stroke();
+
+      // petits "flashes" sporadiques pour casser la répétition et intensifier l'illusion
+      if(Math.random() < params.flashChance){
+        const flashR = (0.12 + 0.06*Math.random()) * scale;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.beginPath();
+        ctx.fillStyle = `hsla(${hue}, ${sat}%, 70%, ${0.2 + Math.random()*0.25})`;
+        ctx.arc(cx + Math.cos(globalRot + a) * flashR, cy + Math.sin(globalRot + a) * flashR, 10 + Math.random()*40, 0, Math.PI*2);
+        ctx.fill();
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    }
+
+    // fine grain radial vignette to enhance depth
+    const g = ctx.createRadialGradient(cx,cy,Math.min(w,h)*0.05,cx,cy,Math.max(w,h));
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(0.75, 'rgba(0,0,0,0.08)');
+    g.addColorStop(1, 'rgba(0,0,0,0.45)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,w,h);
+
+    requestAnimationFrame(draw);
+  }
+
+  // Keyboard controls
+  addEventListener('keydown', (e)=>{
+    if(e.code === 'Space'){ paused = !paused; e.preventDefault(); }
+    if(e.key === 'r' || e.key === 'R'){ started = performance.now(); }
+  });
+
+  // Regénérer basePoints si certains paramètres changent
+  function regen(){
+    basePoints = buildSpiralPoints(params.points, params.turns, params.twist);
+    regenPalette();
+  }
+
+  // Exposition d'une API simple pour la console (débogage / expérimentation)
+  window.spiralOptic = {
+    params, regen, pause: () => paused = true, play: () => paused = false
+  };
+
+  // Lancer l'animation
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
